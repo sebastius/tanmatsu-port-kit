@@ -32,6 +32,7 @@
 #include "sdkconfig.h"
 
 #include <math.h>
+#include <stdbool.h>
 #include <string.h>
 
 #include "bsp/display.h"
@@ -64,6 +65,7 @@ typedef struct {
     size_t stride;         // pixels from one line of the picture to the next
     float  scale;          // along the picture's width
     float  scale_tall;     // along the picture's height
+    int    rotation;       // the bsp_display_rotation_t it was laid out for
     size_t blit_width, blit_height, offset_x, offset_y;  // the drawn area, in panel coordinates
 } layout_t;
 
@@ -103,6 +105,31 @@ static int64_t last_flip_us = 0;
 
 static tpk_display_stats_t stats;
 
+// Automatic rotation, on devices whose badge-bsp has it (the WHY2025 badge, with its accelerometer): the picture
+// turns with the device, in quarter turns. The functions are declared weak, so the port still builds and runs with
+// a badge-bsp without them, and then nothing changes.
+extern esp_err_t              bsp_display_set_auto_rotation(bool enable) __attribute__((weak));
+extern bsp_display_rotation_t bsp_display_get_rotation(void) __attribute__((weak));
+static bsp_display_rotation_t shown_rotation = BSP_DISPLAY_ROTATION_0;
+static int                    refused_rotation = -1;  // a turn the picture does not fit
+
+static bsp_display_rotation_t current_rotation(void) {
+    static bool asked = false;
+    if (!asked) {
+        asked = true;
+        if (bsp_display_set_auto_rotation != NULL) {
+            bsp_display_set_auto_rotation(true);
+        }
+    }
+    const bsp_display_rotation_t r =
+        bsp_display_get_rotation != NULL ? bsp_display_get_rotation() : bsp_display_get_default_rotation();
+    if ((int)r == refused_rotation) {
+        return shown_rotation;
+    }
+    refused_rotation = -1;
+    return r;
+}
+
 static size_t align_up(size_t value) {
     return (value + BUFFER_ALIGNMENT - 1) & ~(size_t)(BUFFER_ALIGNMENT - 1);
 }
@@ -122,12 +149,17 @@ static esp_err_t fit(layout_t* l, size_t width, size_t height, size_t stride) {
     if (width == 0 || height == 0 || stride < width) {
         return ESP_ERR_INVALID_ARG;
     }
-    if ((transpose ? height : width) > panel_width || (transpose ? width : height) > panel_height) {
+    // A picture bigger than the panel (800x480 on the WHY2025 badge's 720x720)
+    // only fits when the PPA scales it down; the CPU path repeats whole pixels.
+    const bool too_big =
+        (transpose ? height : width) > panel_width || (transpose ? width : height) > panel_height;
+    if (too_big && ppa_client == NULL) {
         return ESP_ERR_NOT_SUPPORTED;
     }
-    l->width  = width;
-    l->height = height;
-    l->stride = stride;
+    l->width    = width;
+    l->height   = height;
+    l->stride   = stride;
+    l->rotation = (int)shown_rotation;
 
     // The panel's room along the picture's width and along its height
     float room_wide = (float)(transpose ? panel_height : panel_width);
@@ -148,11 +180,13 @@ static esp_err_t fit(layout_t* l, size_t width, size_t height, size_t stride) {
         scale      = floorf(scale);  // the CPU path repeats whole pixels, as many in both directions
         scale_tall = scale;
     }
-    if (scale < 1.0f) {
-        scale = 1.0f;
+    // Smaller than 1 only for a picture that does not fit; the PPA's smallest step is 1/16.
+    const float least = too_big ? 1.0f / 16.0f : 1.0f;
+    if (scale < least) {
+        scale = least;
     }
-    if (scale_tall < 1.0f) {
-        scale_tall = 1.0f;
+    if (scale_tall < least) {
+        scale_tall = least;
     }
     l->scale      = scale;
     l->scale_tall = scale_tall;
@@ -258,8 +292,10 @@ esp_err_t tpk_display_set_picture_stride(size_t stride) {
     return ESP_OK;
 }
 
-esp_err_t tpk_display_set_picture_size(size_t width, size_t height) {
-    switch (bsp_display_get_default_rotation()) {
+// How the picture lies on the panel for this rotation.
+static void use_rotation(bsp_display_rotation_t rotation) {
+    shown_rotation = rotation;
+    switch (rotation) {
         case BSP_DISPLAY_ROTATION_90:
             transpose    = true;
             flip_outer   = true;
@@ -286,9 +322,18 @@ esp_err_t tpk_display_set_picture_size(size_t width, size_t height) {
             ppa_rotation = PPA_SRM_ROTATION_ANGLE_0;
             break;
     }
+}
 
-    layout_t        l;
-    const esp_err_t res = fit(&l, width, height, width);
+esp_err_t tpk_display_set_picture_size(size_t width, size_t height) {
+    use_rotation(current_rotation());
+
+    layout_t  l;
+    esp_err_t res = fit(&l, width, height, width);
+    if (res == ESP_ERR_NOT_SUPPORTED && shown_rotation != bsp_display_get_default_rotation()) {
+        refused_rotation = (int)shown_rotation;
+        use_rotation(bsp_display_get_default_rotation());
+        res = fit(&l, width, height, width);
+    }
     if (res != ESP_OK) {
         ESP_LOGE(TAG, "Picture %ux%u does not fit the %ux%u panel", (unsigned)width, (unsigned)height,
                  (unsigned)panel_width, (unsigned)panel_height);
@@ -385,14 +430,34 @@ static void present_now(const uint16_t* picture, const layout_t* offered) {
         }
     }
 
-    layout_t l       = *offered;
-    bool     drawn   = false;
+    layout_t l = *offered;
+    const bsp_display_rotation_t turned = current_rotation();
+    if (turned != shown_rotation) {
+        // The device was turned. A picture too wide for the panel that way
+        // (800 pixels on a 720 wide panel) stays as it was.
+        const bsp_display_rotation_t before = shown_rotation;
+        layout_t                     probe;
+        use_rotation(turned);
+        if (fit(&probe, l.width, l.height, l.stride) != ESP_OK) {
+            use_rotation(before);
+            refused_rotation = turned;
+        }
+    }
+    if (l.rotation != (int)shown_rotation) {
+        // Offered before the turn: lay it out again. The letterbox of every
+        // buffer is painted anew, because its area changes.
+        fit(&l, l.width, l.height, l.stride);
+    }
+    bool drawn   = false;
     bool     painted = false;
     while (!drawn) {
         if (ppa_client == NULL) {
             // Whole-pixel scale for the CPU path; the picture was offered
-            // when the PPA still worked.
-            fit(&l, l.width, l.height, l.stride);
+            // when the PPA still worked. A picture bigger than the panel
+            // cannot be drawn without it.
+            if (fit(&l, l.width, l.height, l.stride) != ESP_OK) {
+                return;
+            }
         }
         painted |= letterbox(draw_fb, draw_area, &l);
         if (ppa_client == NULL) {

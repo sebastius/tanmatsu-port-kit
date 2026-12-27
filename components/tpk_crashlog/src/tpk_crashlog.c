@@ -410,6 +410,14 @@ void tpk_crashlog_report_stall(void) {
 
 bool tpk_crashlog_previous_reset_crashed(void) {
     const esp_reset_reason_t reason = esp_reset_reason();
+#ifdef CONFIG_BSP_TARGET_WHY2025
+    // The WHY2025 badge takes one HP_SYS watchdog reset after every power-on or
+    // reset over the serial port, while the PSRAM is tested, and the apps the
+    // launcher starts after it still read ESP_RST_WDT: not a crash of theirs.
+    // A panic or a task or interrupt watchdog still counts.
+    return reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT || reason == ESP_RST_TASK_WDT;
+#else
     return reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT || reason == ESP_RST_TASK_WDT ||
            reason == ESP_RST_WDT;
+#endif
 }
